@@ -82,6 +82,18 @@ namespace SpellHand
         };
 
         // a spell's art, ours while it replaces or adds to what's there
+        struct PreviewArt
+        {
+            RE::BGSArtObject* art = nullptr;
+            float ticket = 0.0f;
+            std::vector<const RE::ModelReferenceEffect*> before;
+            RE::NiPointer<RE::ModelReferenceEffect> effect;
+            int polls = 0;
+
+            explicit operator bool() const { return art != nullptr; }
+            RE::ModelReferenceEffect* operator->() const { return effect.get(); }
+        };
+
         struct Shown
         {
             RE::MagicItem*                                       spell = nullptr;  // for one that's held, which it's of
@@ -92,7 +104,7 @@ namespace SpellHand
             float                                                wait  = 0.0f;     // seconds till then
             RE::TESObjectLIGH*                                   light = nullptr;  // its casting light, placed with it
             RE::NiPointer<RE::NiLight>                           lit;              // and as it's placed
-            std::vector<RE::NiPointer<RE::ModelReferenceEffect>> effects;          // ours, as each is found among the player's
+            std::vector<PreviewArt> effects;          // ours, as each is found among the player's
             int                                                  waking = 0;
         };
         Shown shown;  // the hovered spell's
@@ -207,38 +219,70 @@ namespace SpellHand
             }
             const auto handle = RE::PlayerCharacter::GetSingleton()->CreateRefHandle();
             lists->ForEachModelEffect([&](RE::ModelReferenceEffect* effect) {
-                if (effect->target == handle && !effect->finished) {
+                if (effect && effect->target == handle && !effect->finished) {
                     func(effect);
                 }
                 return RE::BSContainer::ForEachResult::kContinue;
             });
         }
 
-        // Only the exact instance returned by the engine is ours. Never claim
-        // an effect by its art FormID or sweep effects that appeared later.
-        constexpr float PREVIEW_LIFETIME = 120.0f;
-        RE::NiPointer<RE::ModelReferenceEffect> CreatePreviewArt(RE::BGSArtObject* art, RE::NiAVObject* node)
+        // Skyrim 1.6.1170 returns a success sentinel here, not a usable
+        // effect pointer. Never dereference the result of ApplyArtObject.
+        // Tag each request with a distinct finite lifetime; discover only
+        // a unique matching new instance in the engine-owned effect list.
+        std::uint32_t nextTicket = 0;
+        void ResolvePreviewArt(PreviewArt& request)
         {
-            auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!player || !art) {
-                return {};
+            if (!request.art || request.effect || request.polls <= 0) {
+                return;
             }
-            std::vector<const RE::ModelReferenceEffect*> existing;
-            ForEachOfPlayer([&](RE::ModelReferenceEffect* effect) { existing.push_back(effect); });
-            RE::NiPointer<RE::ModelReferenceEffect> result;
-            auto* effect = player->ApplyArtObject(art, PREVIEW_LIFETIME, nullptr, false, false, node);
-            if (PreviewOwnership::IsNew(effect, existing)) {
-                result.reset(effect);
-                logger::info("[SpellPreview] created art {:08X}", art->GetFormID());
-            } else {
-                logger::warn("[SpellPreview] no effect handle for art {:08X}", art->GetFormID());
+            --request.polls;
+            RE::ModelReferenceEffect* match = nullptr;
+            std::size_t matches = 0;
+            ForEachOfPlayer([&](RE::ModelReferenceEffect* candidate) {
+                if (candidate->artObject == request.art &&
+                    candidate->lifetime == request.ticket &&
+                    PreviewOwnership::IsNew(candidate, request.before)) {
+                    match = candidate;
+                    ++matches;
+                }
+            });
+            if (matches == 1) {
+                request.effect.reset(match);
+                request.effect->lifetime = 120.0f;
+                request.before.clear();
+                logger::info("[SpellPreview] acquired art {:08X} from engine list", request.art->GetFormID());
+            } else if (matches > 1 || request.polls == 0) {
+                request.polls = 0;
+                logger::warn("[SpellPreview] unconfirmed art {:08X}; leaving finite lifetime intact", request.art->GetFormID());
             }
-            return result;
         }
 
-        void FinishPreviewArt(RE::NiPointer<RE::ModelReferenceEffect>& effect)
+        PreviewArt CreatePreviewArt(RE::BGSArtObject* art, RE::NiAVObject* node)
         {
-            PreviewOwnership::Finish(effect);
+            PreviewArt request;
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            if (!player || !art) {
+                return request;
+            }
+            request.art = art;
+            // Exact binary fractions avoid approximate float comparison.
+            request.ticket = 2.0f + static_cast<float>((++nextTicket % 65535u) + 1u) / 65536.0f;
+            request.polls = 120;
+            ForEachOfPlayer([&](RE::ModelReferenceEffect* effect) { request.before.push_back(effect); });
+            logger::info("[SpellPreview] requesting art {:08X}", art->GetFormID());
+            (void)player->ApplyArtObject(art, request.ticket, nullptr, false, false, node);
+            ResolvePreviewArt(request);
+            return request;
+        }
+
+        void FinishPreviewArt(PreviewArt& request)
+        {
+            // An unresolved request may already be in the list; resolve
+            // without ever using the native return value or broad sweeping.
+            ResolvePreviewArt(request);
+            PreviewOwnership::Finish(request.effect);
+            request = {};
         }
 
         // a stopped spell's light, kept on till the next one's is, so the hand doesn't go dark between them while its art loads
@@ -434,7 +478,7 @@ namespace SpellHand
         struct RuneInstance
         {
             RE::BGSArtObject* art;
-            RE::NiPointer<RE::ModelReferenceEffect> effect;
+            PreviewArt effect;
             bool reported = false;
         };
         std::vector<RuneInstance> runePreview;
@@ -493,7 +537,7 @@ namespace SpellHand
             }
 
             std::erase_if(runePreview, [&](RuneInstance& item) {
-                if (!item.effect || item.effect->finished ||
+                if ((item.effect.effect && item.effect->finished) ||
                     std::ranges::find(wanted, item.art) == wanted.end()) {
                     FinishPreviewArt(item.effect);
                     return true;
@@ -501,7 +545,8 @@ namespace SpellHand
                 return false;
             });
             for (auto& item : runePreview) {
-                if (!item.reported && item.effect && item.effect->artObject3D) {
+                ResolvePreviewArt(item.effect);
+                if (!item.reported && item.effect.effect && item.effect->artObject3D) {
                     logger::info("[RunePreview] loaded art {:08X}", item.art->GetFormID());
                     item.reported = true;
                 }
@@ -540,7 +585,7 @@ namespace SpellHand
             }
             const std::size_t wanted = std::size_t{ shown.right } + std::size_t{ shown.left };
             const bool        ready  = wanted > 0 && shown.effects.size() == wanted &&
-                                std::ranges::all_of(shown.effects, [](const auto& own) { return own->artObject3D != nullptr; });
+                                std::ranges::all_of(shown.effects, [](const auto& own) { return own.effect && own->artObject3D != nullptr; });
             Restore(!shown.right, !shown.left);
 
             auto* player = RE::PlayerCharacter::GetSingleton();
@@ -557,7 +602,7 @@ namespace SpellHand
                 // sequences), and its glows face the camera whatever their scale. its light goes with it
                 for (const auto& child : hung->GetChildren()) {
                     const auto own = std::ranges::any_of(shown.effects, [&](const auto& effect) {
-                        return effect->artObject3D.get() == child.get();
+                        return effect.effect && effect->artObject3D.get() == child.get();
                     });
                     if (!child || own || child.get() == shown.lit.get()) {
                         continue;
@@ -596,6 +641,9 @@ namespace SpellHand
         // only matters to the graph's way in, which the right hand's event takes for either
         void Wake(Shown& a_shown)
         {
+            for (auto& own : a_shown.effects) {
+                ResolvePreviewArt(own);
+            }
             if (a_shown.waking <= 0) {
                 return;
             }
@@ -604,7 +652,7 @@ namespace SpellHand
             // light node, and out of sight with it
             if (a_shown.light && !a_shown.lit) {
                 for (const auto& own : a_shown.effects) {
-                    if (auto* node = own->artObject3D ? own->artObject3D->AsNode() : nullptr) {
+                    if (auto* node = own.effect && own->artObject3D ? own->artObject3D->AsNode() : nullptr) {
                         a_shown.lit.reset(a_shown.light->GenDynamic(RE::PlayerCharacter::GetSingleton(), node, false, true, false));
                         break;
                     }
@@ -614,7 +662,7 @@ namespace SpellHand
             const std::size_t wanted = std::size_t{ a_shown.right } + std::size_t{ a_shown.left };
             bool              told   = a_shown.effects.size() == wanted;
             for (const auto& own : a_shown.effects) {
-                told = own->artObject3D && own->NotifyAnimationGraph("MRh_SpellReady_Event") && told;
+                told = own.effect && own->artObject3D && own->NotifyAnimationGraph("MRh_SpellReady_Event") && told;
             }
             a_shown.waking = told ? 0 : a_shown.waking - 1;
         }
