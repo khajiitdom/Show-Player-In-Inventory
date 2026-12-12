@@ -372,7 +372,12 @@ namespace MenuPose
 
     void Begin(std::string_view menuName)
     {
-        if (active || !Settings::values.separatePose) {
+        // Strange Runes registers Papyrus animation events on the world graph.
+        // Even when native sinks are restored, swapping graphs can interrupt those
+        // registrations or emit synthetic draw/sheath events. Keep the world graph.
+        const auto* data = RE::TESDataHandler::GetSingleton();
+        if (active || !Settings::values.separatePose ||
+            (data && data->LookupModByName("StrangeRunes.esp"))) {
             return;
         }
         auto* player     = RE::PlayerCharacter::GetSingleton();
