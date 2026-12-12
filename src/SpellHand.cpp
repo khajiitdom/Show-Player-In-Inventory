@@ -240,9 +240,7 @@ namespace SpellHand
             RE::ModelReferenceEffect* match = nullptr;
             std::size_t matches = 0;
             ForEachOfPlayer([&](RE::ModelReferenceEffect* candidate) {
-                if (candidate->artObject == request.art &&
-                    candidate->lifetime == request.ticket &&
-                    PreviewOwnership::IsNew(candidate, request.before)) {
+                if (PreviewOwnership::MatchesTicket(candidate, request.before, request.art, request.ticket)) {
                     match = candidate;
                     ++matches;
                 }
@@ -267,7 +265,7 @@ namespace SpellHand
             }
             request.art = art;
             // Exact binary fractions avoid approximate float comparison.
-            request.ticket = 2.0f + static_cast<float>((++nextTicket % 65535u) + 1u) / 65536.0f;
+            request.ticket = PreviewOwnership::Ticket(++nextTicket);
             request.polls = 120;
             ForEachOfPlayer([&](RE::ModelReferenceEffect* effect) { request.before.push_back(effect); });
             logger::info("[SpellPreview] requesting art {:08X}", art->GetFormID());
