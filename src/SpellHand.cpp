@@ -12,7 +12,6 @@ namespace SpellHand
 		constexpr auto EITHER_HAND  = RE::FormID{ 0x13F44 };
         constexpr auto BOTH_HANDS   = RE::FormID{ 0x13F45 };  // the BothHands equip slot, which ritual spells take
         constexpr int  WAKE_FRAMES  = 600;                    // to tell loaded art it's ready. art without a graph never hears
-        constexpr int  FADE_FRAMES  = 30;                     // to keep a stopped spell's light on while the next one's art loads
         constexpr auto ROOT_NODE    = "NPC Root [Root]";
         constexpr auto AWAY         = 100000.0f;              // units a readied hand's own art's moved down, out of sight
         constexpr auto TURN         = -0.7f;                  // radians turned in the magic menu, the right hand towards the camera
@@ -139,6 +138,43 @@ namespace SpellHand
             });
         }
 
+        struct MutedLight
+        {
+            RE::NiPointer<RE::NiLight> light;
+            float fade = 0.0f;
+        };
+        std::array<MutedLight, 2> mutedLights{};
+        void RestoreLight(bool left)
+        {
+            auto& saved = mutedLights[left ? 1 : 0];
+            if (saved.light) {
+                auto& fade = saved.light->GetLightRuntimeData().fade;
+                if (fade == 0.0f) fade = saved.fade;
+            }
+            saved = {};
+        }
+        void MuteLight(RE::NiLight* light, bool left)
+        {
+            auto& saved = mutedLights[left ? 1 : 0];
+            if (saved.light.get() != light) {
+                RestoreLight(left);
+                if (!light) return;
+                saved.light.reset(light);
+                saved.fade = light->GetLightRuntimeData().fade;
+            }
+            if (light) {
+                auto& fade = light->GetLightRuntimeData().fade;
+                if (fade != 0.0f) saved.fade = fade;
+                fade = 0.0f;
+            }
+        }
+        void RestoreReadied()
+        {
+            Restore(true, true);
+            RestoreLight(false);
+            RestoreLight(true);
+        }
+
         // the arms raised in the pose
         enum class Arms
         {
@@ -167,8 +203,10 @@ namespace SpellHand
             }
 
             RE::GFxValue entry, formId;
-            if (list->root.IsObject() && list->root.GetMember("selectedEntry", &entry) && entry.IsObject() &&
-                entry.GetMember("formId", &formId) && formId.IsNumber()) {
+            if (list->root.IsObject() && list->root.GetMember("selectedEntry", &entry)) {
+                if (!entry.IsObject() || !entry.GetMember("formId", &formId) || !formId.IsNumber()) {
+                    return nullptr;
+                }
                 return RE::TESForm::LookupByID<RE::MagicItem>(static_cast<RE::FormID>(formId.GetNumber()));
             }
             auto* item = list->GetSelectedItem();
@@ -279,17 +317,12 @@ namespace SpellHand
             // An unresolved request may already be in the list; resolve
             // without ever using the native return value or broad sweeping.
             ResolvePreviewArt(request);
+            if (request.effect && request.effect->artObject3D) {
+                request.effect->artObject3D->SetAppCulled(true);
+            }
             PreviewOwnership::Finish(request.effect);
             request = {};
         }
-
-        // a stopped spell's light, kept on till the next one's is, so the hand doesn't go dark between them while its art loads
-        struct Fading
-        {
-            RE::NiPointer<RE::NiLight> lit;
-            int                        frames;
-        };
-        std::vector<Fading> fading;
 
         void RemoveLight(RE::NiPointer<RE::NiLight>& lit)
         {
@@ -311,7 +344,7 @@ namespace SpellHand
                 FinishPreviewArt(own);
             }
             if (a_shown.lit) {
-                fading.push_back({ std::move(a_shown.lit), FADE_FRAMES });
+                RemoveLight(a_shown.lit);
             }
             a_shown = {};
         }
@@ -575,64 +608,92 @@ namespace SpellHand
             }
         }
 
+        void HideObject(RE::NiAVObject* object, bool left)
+        {
+            if (!object) return;
+            auto it = std::ranges::find(hidden, object, [](const Away& a) { return a.object.get(); });
+            if (it == hidden.end()) {
+                RE::NiPointer<RE::NiAVObject> keep;
+                keep.reset(object);
+                it = hidden.insert(hidden.end(), Away{ std::move(keep), object->local.translate, left });
+            } else if (IsAway(*it)) {
+                return;
+            } else {
+                it->at = object->local.translate;
+            }
+            object->local.translate.z -= AWAY;
+        }
+        bool IsPreviewObject(const RE::NiAVObject* object)
+        {
+            const auto owned = [&](const PreviewArt& item) {
+                return item.effect && item.effect->artObject3D.get() == object;
+            };
+            return std::ranges::any_of(shown.effects, owned) ||
+                   std::ranges::any_of(held.effects, owned) ||
+                   std::ranges::any_of(runePreview, [&](const RuneInstance& item) { return owned(item.effect); });
+        }
+        bool UnderNode(const RE::NiAVObject* object, const RE::NiAVObject* root)
+        {
+            if (!object || !root || object == root) return false;
+            for (auto* parent = object->parent; parent; parent = parent->parent) {
+                if (parent == root) return true;
+            }
+            return false;
+        }
         void HideReadied()
         {
-            if (PreserveExternalMagicArt()) {
-                Restore(true, true);
-                return;
-            }
-            const std::size_t wanted = std::size_t{ shown.right } + std::size_t{ shown.left };
-            const bool        ready  = wanted > 0 && shown.effects.size() == wanted &&
-                                std::ranges::all_of(shown.effects, [](const auto& own) { return own.effect && own->artObject3D != nullptr; });
-            Restore(!shown.right, !shown.left);
-
             auto* player = RE::PlayerCharacter::GetSingleton();
+            const std::size_t wanted = std::size_t{ shown.right } + std::size_t{ shown.left };
+            const bool ready = wanted > 0 && shown.effects.size() == wanted &&
+                std::ranges::all_of(shown.effects, [](const auto& own) {
+                    return own.effect && !own->finished && own->artObject3D != nullptr;
+                });
             for (const bool left : { false, true }) {
-                if (!(left ? shown.left : shown.right)) {
+                if (!ready || !(left ? shown.left : shown.right)) {
+                    Restore(!left, left);
+                    RestoreLight(left);
                     continue;
                 }
-                auto* node = player->GetNodeByName(left ? LEFT_NODE : RIGHT_NODE);
-                auto* hung = node ? node->AsNode() : nullptr;
-                if (!hung) {
+                const auto source = left ? RE::MagicSystem::CastingSource::kLeftHand : RE::MagicSystem::CastingSource::kRightHand;
+                auto* caster = static_cast<RE::ActorMagicCaster*>(player->GetMagicCaster(source));
+                auto* root = player->GetNodeByName(left ? LEFT_NODE : RIGHT_NODE);
+                auto* original = ReadiedArtOf(left);
+                if (!root || !original || !caster) {
+                    Restore(!left, left);
+                    RestoreLight(left);
                     continue;
                 }
-                // moved far below rather than hidden or shrunk, as the game hides and shows the art and its parts itself (its glows by their
-                // sequences), and its glows face the camera whatever their scale. its light goes with it
-                for (const auto& child : hung->GetChildren()) {
-                    const auto own = std::ranges::any_of(shown.effects, [&](const auto& effect) {
-                        return effect.effect && effect->artObject3D.get() == child.get();
-                    });
-                    if (!child || own || child.get() == shown.lit.get()) {
-                        continue;
-                    }
-                    // again if the game's placed it since
-                    auto away = std::ranges::find(hidden, child.get(), [](const Away& a_away) { return a_away.object.get(); });
-                    if (away == hidden.end() && !ready) {
-                        continue;  // ours may be among what's new
-                    }
-                    if (away == hidden.end()) {
-                        away = hidden.insert(hidden.end(), Away{ child, child->local.translate, left });
-                    } else if (!IsAway(*away)) {
-                        away->at = child->local.translate;
+                auto* equipped = player->GetEquippedObject(left);
+                auto* spell = equipped ? equipped->As<RE::MagicItem>() : nullptr;
+                const auto oldRunes = PreserveExternalMagicArt() ? RuneArts(spell, left, IsBothHands(spell)) :
+                    std::vector<RE::BGSArtObject*>{};
+                std::vector<RE::NiAVObject*> foreignRoots;
+                ForEachOfPlayer([&](RE::ModelReferenceEffect* effect) {
+                    auto* object = effect->artObject3D.get();
+                    if (!object || IsPreviewObject(object)) return;
+                    const bool oldRune = std::ranges::find(oldRunes, effect->artObject) != oldRunes.end() &&
+                        std::ranges::find(requestedRunes, effect->artObject) == requestedRunes.end();
+                    if ((effect->artObject == original && UnderNode(object, root)) || oldRune) {
+                        HideObject(object, left);
                     } else {
-                        continue;
+                        foreignRoots.push_back(object);
                     }
-                    child->local.translate.z -= AWAY;
+                });
+                // Native casting art may not be in ProcessLists. Only hide a
+                // light-associated subtree confirmed to belong to this caster.
+                if (caster->light && caster->castingArt == original) {
+                    auto* object = caster->light->objectNode.get();
+                    if (object && UnderNode(object, root) && !IsPreviewObject(object) &&
+                        !std::ranges::any_of(foreignRoots, [&](const auto* other) {
+                            return other == object || UnderNode(other, object) || UnderNode(object, other);
+                        })) {
+                        HideObject(object, left);
+                    }
+                    MuteLight(caster->light->light.get(), left);
+                } else {
+                    RestoreLight(left);
                 }
             }
-        }
-
-        // off once a light that's coming is on, or straight away with none coming
-        void FadeLights(bool a_now)
-        {
-            const auto coming = [](const Shown& a_shown) { return a_shown.art && a_shown.light && !a_shown.lit; };
-            const bool waiting = !a_now && (coming(shown) || coming(held));
-            for (auto& one : fading) {
-                if (!waiting || --one.frames <= 0) {
-                    RemoveLight(one.lit);
-                }
-            }
-            std::erase_if(fading, [](const Fading& one) { return !one.lit; });
         }
 
         // the art's graph waits in its intro, dim, until it's told the spell's ready, which it can only be once the art's loaded. its hand
@@ -652,6 +713,9 @@ namespace SpellHand
                 for (const auto& own : a_shown.effects) {
                     if (auto* node = own.effect && own->artObject3D ? own->artObject3D->AsNode() : nullptr) {
                         a_shown.lit.reset(a_shown.light->GenDynamic(RE::PlayerCharacter::GetSingleton(), node, false, true, false));
+                        if (a_shown.lit) {
+                            a_shown.lit->GetLightRuntimeData().fade *= 0.25f;
+                        }
                         break;
                     }
                 }
@@ -748,9 +812,7 @@ namespace SpellHand
                 auto* item = equipped[a_hand] ? equipped[a_hand]->As<RE::MagicItem>() : nullptr;
                 return CastingArtOf(item) ? item : nullptr;
             };
-            if (turn && spell && !CastingArtOf(spell)) {
-                spell = spellIn(0);
-            }
+
             const bool both      = IsBothHands(spell);
             auto*      art       = CastingArtOf(spell);
             auto*      heldSpell = turn && spell && !both ? spellIn(1) : nullptr;
@@ -808,6 +870,7 @@ namespace SpellHand
             if (spell == shownSpell && right == shownRight && left == shownLeft && raise == shownPosed) {
                 return;
             }
+            RestoreReadied();
             StopArt(shown);
             shownSpell = spell;
             shownRight = right;
@@ -850,7 +913,12 @@ namespace SpellHand
         const bool raise  = !readied;
         const bool inMenu = magicMenu && FUCK::IsCameraSubject(player);
         // turned for the view only with hands down, as readied they're shown as they stand
-        Show(client, inMenu ? HandSpell(GetHovered()) : nullptr, inMenu && raise, raise);
+        auto* hovered = inMenu ? HandSpell(GetHovered()) : nullptr;
+        if (!hovered || !CastingArtOf(hovered)) {
+            Clear(client);
+            return;
+        }
+        Show(client, hovered, raise, raise);
         for (auto* each : { &shown, &held }) {
             if (each->art && !each->begun && (each->wait -= interval) <= 0.0f) {
                 StartArt(*each);
@@ -858,14 +926,13 @@ namespace SpellHand
         }
         // Avoid synthetic caster events for Strange Runes' real gameplay state.
         Charge(inMenu && readied && !PreserveExternalMagicArt());
+        Wake(shown);
+        Wake(held);
         if (!raise) {
             HideReadied();
         } else {
-            Restore(true, true);
+            RestoreReadied();
         }
-        Wake(shown);
-        Wake(held);
-        FadeLights(false);
     }
 
     void ResetEffects()
@@ -873,8 +940,7 @@ namespace SpellHand
         ClearRunes();
         StopArt(shown);
         StopArt(held);
-        FadeLights(true);
-        Restore(true, true);
+        RestoreReadied();
         shownSpell = nullptr;
         shownRight = false;
         shownLeft = false;
@@ -893,8 +959,7 @@ namespace SpellHand
         ClearRunes();
         StopArt(shown);
         StopArt(held);
-        FadeLights(true);
-        Restore(true, true);
+        RestoreReadied();
         Charge(false);
         shownSpell = nullptr;
         shownRight = false;
