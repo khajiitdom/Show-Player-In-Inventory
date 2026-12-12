@@ -1,4 +1,5 @@
 #include "SpellHand.h"
+#include "PreviewOwnership.h"
 
 namespace SpellHand
 {
@@ -222,8 +223,11 @@ namespace SpellHand
             if (!player || !art) {
                 return {};
             }
+            std::vector<const RE::ModelReferenceEffect*> existing;
+            ForEachOfPlayer([&](RE::ModelReferenceEffect* effect) { existing.push_back(effect); });
             RE::NiPointer<RE::ModelReferenceEffect> result;
-            if (auto* effect = player->ApplyArtObject(art, PREVIEW_LIFETIME, nullptr, false, false, node)) {
+            auto* effect = player->ApplyArtObject(art, PREVIEW_LIFETIME, nullptr, false, false, node);
+            if (PreviewOwnership::IsNew(effect, existing)) {
                 result.reset(effect);
                 logger::info("[SpellPreview] created art {:08X}", art->GetFormID());
             } else {
@@ -234,10 +238,7 @@ namespace SpellHand
 
         void FinishPreviewArt(RE::NiPointer<RE::ModelReferenceEffect>& effect)
         {
-            if (effect && !effect->finished) {
-                effect->finished = true;
-            }
-            effect.reset();
+            PreviewOwnership::Finish(effect);
         }
 
         // a stopped spell's light, kept on till the next one's is, so the hand doesn't go dark between them while its art loads
@@ -398,7 +399,7 @@ namespace SpellHand
             auto* types = RuneForm<RE::BGSListForm>(0xA8F, 0x23F883);
             auto* list = ritual ? RuneForm<RE::BGSListForm>(0xAC7, 0x2449BB) :
                 left ? RuneForm<RE::BGSListForm>(0xAC8, 0x2449BC) : RuneForm<RE::BGSListForm>(0xAC9, 0x2449BD);
-            if (!types || !list || types->forms.size() != list->forms.size()) {
+            if (!types || !list || types->forms.size() != 55 || types->forms.size() != list->forms.size()) {
                 return result;
             }
             const int type = ClassifyRune(spell, *types);
@@ -415,8 +416,11 @@ namespace SpellHand
                     continue;
                 }
                 auto* effect = entry->baseEffect;
-                const std::string_view editorID = effect->GetFormEditorID();
-                if (editorID.find("_NPC") != std::string_view::npos) {
+                // Player/NPC variants in the shipped records use GetIsID
+                // on PlayerRef in the base effect conditions. Do not evaluate
+                // the rune ability's equip/casting conditions in the menu.
+                auto* player = RE::PlayerCharacter::GetSingleton();
+                if (!player || !effect->conditions.IsTrue(player, player)) {
                     continue;
                 }
                 auto* art = effect->data.hitEffectArt;
@@ -431,9 +435,11 @@ namespace SpellHand
         {
             RE::BGSArtObject* art;
             RE::NiPointer<RE::ModelReferenceEffect> effect;
+            bool reported = false;
         };
         std::vector<RuneInstance> runePreview;
         std::vector<RE::BGSArtObject*> requestedRunes;
+        std::vector<RE::BGSArtObject*> failedRunes;
         RE::NiPointer<RE::NiAVObject> runeSkeleton;
         void ClearRunes()
         {
@@ -445,6 +451,7 @@ namespace SpellHand
             }
             runePreview.clear();
             requestedRunes.clear();
+            failedRunes.clear();
             runeSkeleton.reset();
         }
 
@@ -482,6 +489,7 @@ namespace SpellHand
             if (wanted != requestedRunes) {
                 logger::info("[RunePreview] spell {:08X}, {} requested art objects", spell->GetFormID(), wanted.size());
                 requestedRunes = wanted;
+                failedRunes.clear();
             }
 
             std::erase_if(runePreview, [&](RuneInstance& item) {
@@ -492,7 +500,16 @@ namespace SpellHand
                 }
                 return false;
             });
+            for (auto& item : runePreview) {
+                if (!item.reported && item.effect && item.effect->artObject3D) {
+                    logger::info("[RunePreview] loaded art {:08X}", item.art->GetFormID());
+                    item.reported = true;
+                }
+            }
             for (auto* art : wanted) {
+                if (std::ranges::find(failedRunes, art) != failedRunes.end()) {
+                    continue;
+                }
                 if (std::ranges::any_of(runePreview, [&](const auto& item) { return item.art == art; })) {
                     continue;
                 }
@@ -508,7 +525,9 @@ namespace SpellHand
                 // forearm). Do not force wrist art onto the magic casting node.
                 auto instance = CreatePreviewArt(art, nullptr);
                 if (instance) {
-                    runePreview.push_back({ art, std::move(instance) });
+                    runePreview.push_back({ art, std::move(instance), false });
+                } else {
+                    failedRunes.push_back(art);
                 }
             }
         }
