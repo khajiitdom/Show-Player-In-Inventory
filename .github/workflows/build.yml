@@ -1,0 +1,39 @@
+name: Build Runic Arts compatibility
+on:
+  push:
+    branches: [runic-arts-compat]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Configure
+        shell: pwsh
+        run: |
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          cmake --preset vs2022-windows-vcpkg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build
+        run: cmake --build --preset vs2022-windows-vcpkg
+      - name: Package for MO2
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force staging/SKSE/Plugins | Out-Null
+          Copy-Item package/Data/* staging/ -Recurse -Force
+          Copy-Item build/Release/ShowPlayerInInventory.dll staging/SKSE/Plugins/
+          if (Test-Path build/Release/ShowPlayerInInventory.pdb) {
+            Copy-Item build/Release/ShowPlayerInInventory.pdb staging/SKSE/Plugins/
+          }
+          if (!(Test-Path staging/SKSE/Plugins/ShowPlayerInInventory.dll)) { throw "Missing DLL" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Show-Player-in-Inventory-Runic-Compatibility-test
+          path: staging/
+          if-no-files-found: error
