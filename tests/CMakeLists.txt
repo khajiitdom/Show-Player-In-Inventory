@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.21)
+project(PreviewOwnershipTests LANGUAGES CXX)
+enable_testing()
+add_executable(PreviewOwnershipTests PreviewOwnershipTests.cpp)
+target_compile_features(PreviewOwnershipTests PRIVATE cxx_std_20)
+add_test(NAME PreviewOwnershipTests COMMAND PreviewOwnershipTests)
