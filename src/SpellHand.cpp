@@ -353,8 +353,21 @@ namespace SpellHand
         // the readied spell's own art, which the game can add again as it changes state, so any it adds are moved away each frame too. a
         // hand's first moved once ours are there to take its place, so they're never taken for theirs, and the readied art isn't gone
         // before ours shows, then kept away till nothing of ours is in it, so it doesn't come back between one spell hovered and the next
+        // Strange Runes attaches gameplay-owned art to the player's magic skeleton.
+        // The original blanket child relocation cannot distinguish that art from
+        // the engine's readied spell. Prefer visible overlap over hiding foreign FX.
+        bool PreserveExternalMagicArt()
+        {
+            const auto* data = RE::TESDataHandler::GetSingleton();
+            return data && data->LookupModByName("StrangeRunes.esp") != nullptr;
+        }
+
         void HideReadied()
         {
+            if (PreserveExternalMagicArt()) {
+                Restore(true, true);
+                return;
+            }
             FindOwn(shown);
             const std::size_t wanted = std::size_t{ shown.right } + std::size_t{ shown.left };
             const bool        ready  = wanted > 0 && shown.effects.size() == wanted &&
