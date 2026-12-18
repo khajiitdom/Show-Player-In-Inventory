@@ -713,9 +713,6 @@ namespace SpellHand
                 for (const auto& own : a_shown.effects) {
                     if (auto* node = own.effect && own->artObject3D ? own->artObject3D->AsNode() : nullptr) {
                         a_shown.lit.reset(a_shown.light->GenDynamic(RE::PlayerCharacter::GetSingleton(), node, false, true, false));
-                        if (a_shown.lit) {
-                            a_shown.lit->GetLightRuntimeData().fade *= 0.25f;
-                        }
                         break;
                     }
                 }
