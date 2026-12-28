@@ -1,5 +1,6 @@
 #include "SpellHand.h"
 #include "PreviewOwnership.h"
+#include "Settings.h"
 
 namespace SpellHand
 {
@@ -321,6 +322,7 @@ namespace SpellHand
             int count = 0;
             RE::BSVisit::TraverseScenegraphLights(root, [&](RE::NiPointLight* light) {
                 light->GetLightRuntimeData().fade = 0.0f;
+                light->SetAppCulled(true);
                 if (scene) {
                     scene->RemoveLight(light);
                 }
@@ -372,11 +374,11 @@ namespace SpellHand
 
         void StopArt(Shown& a_shown)
         {
-            for (auto& own : a_shown.effects) {
-                FinishPreviewArt(own);
-            }
             if (a_shown.lit) {
                 RemoveLight(a_shown.lit);
+            }
+            for (auto& own : a_shown.effects) {
+                FinishPreviewArt(own);
             }
             a_shown = {};
         }
@@ -735,13 +737,16 @@ namespace SpellHand
             for (auto& own : a_shown.effects) {
                 ResolvePreviewArt(own);
             }
+            if (!Settings::values.previewLight) {
+                RemoveLight(a_shown.lit);
+            }
             if (a_shown.waking <= 0) {
                 return;
             }
 
             // its light on its own art, once that's loaded, so it comes and goes with it. hung from the hand, it went on the readied art's
             // light node, and out of sight with it
-            if (a_shown.light && !a_shown.lit) {
+            if (Settings::values.previewLight && a_shown.light && !a_shown.lit) {
                 for (const auto& own : a_shown.effects) {
                     if (auto* node = own.effect && own->artObject3D ? own->artObject3D->AsNode() : nullptr) {
                         a_shown.lit.reset(a_shown.light->GenDynamic(RE::PlayerCharacter::GetSingleton(), node, false, true, false));

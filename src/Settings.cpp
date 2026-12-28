@@ -32,6 +32,7 @@ namespace
         { "bShowInCombat",     &Settings::Values::showInCombat },
         { "bTurnOnStop",       &Settings::Values::turnOnStop },
         { "bPreviewSpell",     &Settings::Values::previewSpell },
+        { "bPreviewLight",     &Settings::Values::previewLight },
         { "fItemCardX",        &Settings::Values::itemCardX },
         { "fItemCardY",        &Settings::Values::itemCardY },
         { "fItemCardScale",    &Settings::Values::itemCardScale },

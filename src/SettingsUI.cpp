@@ -511,6 +511,9 @@ namespace
             FUCK::BeginDisabled(!values.showMagic);
             Checkbox("$SPII_PreviewSpell"_T, values.previewSpell, "$SPII_PreviewSpellTT"_T);
             FUCK::EndDisabled();
+            FUCK::BeginDisabled(!values.showMagic || !values.previewSpell);
+            Checkbox("$SPII_PreviewLight"_T, values.previewLight, "$SPII_PreviewLightTT"_T);
+            FUCK::EndDisabled();
             FUCK::Unindent();
             menus |= Checkbox("$SPII_ShowBooks"_T, values.showBooks, "$SPII_ShowBooksTT"_T);
 
