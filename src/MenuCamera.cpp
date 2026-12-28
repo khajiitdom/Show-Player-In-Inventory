@@ -936,6 +936,20 @@ namespace
         return forceThird && returnTo1st && forceThird->value == 1.0f && returnTo1st->value == 1.0f;
     }
 
+    // Improved Camera's first person is the third-person camera zoomed into the head, which it then runs as first person
+    constexpr float IMPROVED_CAMERA_ZOOM = -0.275f;
+
+    RE::ThirdPersonState* ImprovedCameraFirstPerson(RE::PlayerCamera* camera)
+    {
+        static const bool installed = GetModuleHandleW(L"ImprovedCameraSE.dll") != nullptr;
+        auto*             state     = camera->currentState.get();
+        if (!installed || !state || state->id != RE::CameraState::kThirdPerson) {
+            return nullptr;
+        }
+        auto* third = static_cast<RE::ThirdPersonState*>(state);
+        return third->targetZoomOffset == IMPROVED_CAMERA_ZOOM ? third : nullptr;
+    }
+
     // the game's own field of view, from its ini
     float GetDefaultWorldFOV(float fallback)
     {
@@ -1142,7 +1156,7 @@ void MenuCamera::OnPerspectiveUpdate(bool firstPerson)
                 auto* player = RE::PlayerCharacter::GetSingleton();
                 if (player && camera && !MenuCamera::GetSingleton()->IsActive() && !player->IsOnMount() && !GetWorkbench(player) &&
                     camera->currentState && camera->currentState->id == RE::CameraState::kThirdPerson) {
-                    camera->ForceFirstPerson();
+                    MenuCamera::GetSingleton()->EnterFirstPerson(camera);
                 }
             });
         }
@@ -1220,6 +1234,7 @@ void MenuCamera::Start(std::string_view menuName)
 
     playerAngleX = player->GetAngleX();
     playerAngleZ = player->GetAngleZ();
+    endAngleZ    = playerAngleZ;
     shownMenu = menuName;
 
     // in a follower's inventory the follower is shown instead, through the player's camera, as is whoever's given a gift, in barter the
@@ -1295,7 +1310,16 @@ void MenuCamera::Start(std::string_view menuName)
         constexpr auto JUST_NOW = std::chrono::seconds(3);
         const bool forLooting = menuName == RE::ContainerMenu::MENU_NAME && std::chrono::steady_clock::now() - firstPersonAt < JUST_NOW &&
                                 InteractionsReturnsToFirstPerson();
-        restoreFirstPerson = state == RE::CameraState::kFirstPerson || cachedFirstPerson || forLooting;
+        // Improved Camera's zoomed out to a third-person one, so it lets go of the camera for the menu
+        auto* improved     = ImprovedCameraFirstPerson(camera);
+        restoreFirstPerson = state == RE::CameraState::kFirstPerson || cachedFirstPerson || forLooting || improved;
+        improvedCameraZoom.reset();
+        if (improved) {
+            improvedCameraZoom          = improved->targetZoomOffset;
+            const float zoom            = improved->savedZoomOffset > IMPROVED_CAMERA_ZOOM ? improved->savedZoomOffset : 0.2f;
+            improved->targetZoomOffset  = zoom;
+            improved->currentZoomOffset = zoom;
+        }
     }
     if (!ridingCamera && !furnitureBase && state < RE::CameraState::kThirdPerson) {
         camera->SetState(camera->cameraStates[RE::CameraState::kThirdPerson].get());
@@ -1592,17 +1616,32 @@ void MenuCamera::RestorePerspective()
     }
     auto* player = RE::PlayerCharacter::GetSingleton();
     auto* camera = RE::PlayerCamera::GetSingleton();
-    if (!player || !camera || !camera->currentState || player->IsOnMount()) {
-        return;
-    }
-    const auto state = camera->currentState->id;
-    if (state == RE::CameraState::kMount || state == RE::CameraState::kDragon) {
+    const auto state = camera && camera->currentState ? camera->currentState->id : RE::CameraState::kTotal;
+    if (!player || state == RE::CameraState::kTotal || player->IsOnMount() || state == RE::CameraState::kMount ||
+        state == RE::CameraState::kDragon) {
+        improvedCameraZoom.reset();
         return;
     }
     if (GetWorkbench(player)) {
         firstPersonAfterBench = true;
     } else if (state == RE::CameraState::kThirdPerson || state == RE::CameraState::kTween) {
+        EnterFirstPerson(camera);
+    } else {
+        improvedCameraZoom.reset();
+    }
+}
+
+// the game's first person, or Improved Camera's, by zooming its third-person camera back into the head
+void MenuCamera::EnterFirstPerson(RE::PlayerCamera* camera)
+{
+    const auto zoom = std::exchange(improvedCameraZoom, std::nullopt);
+    auto*      state = camera->currentState.get();
+    if (!zoom) {
         camera->ForceFirstPerson();
+    } else if (state && state->id == RE::CameraState::kThirdPerson) {
+        auto* third              = static_cast<RE::ThirdPersonState*>(state);
+        third->targetZoomOffset  = *zoom;
+        third->currentZoomOffset = *zoom;
     }
 }
 
@@ -1638,6 +1677,20 @@ void MenuCamera::Stop()
 
     auto* player = RE::PlayerCharacter::GetSingleton();
     auto* camera = RE::PlayerCamera::GetSingleton();
+
+    // back in first person the view is their heading, so it comes back as the third-person camera would: still walking, the way the
+    // menu's view looked (FUCK leaves the game camera looking that way), so the direction held carries on, otherwise as before the menu
+    std::optional<float> firstPersonYaw;
+    if (restoreFirstPerson && !restarting) {
+        const auto* controls = RE::PlayerControls::GetSingleton();
+        const bool  moving   = controls && controls->data.moveInputVec.Length() >= 0.01f;
+        const auto* state    = camera->currentState.get();
+        if (moving && state && state->id == RE::CameraState::kThirdPerson) {
+            firstPersonYaw = player->GetAngleZ() + static_cast<const RE::ThirdPersonState*>(state)->freeRotation.x;
+        } else {
+            firstPersonYaw = playerAngleZ;
+        }
+    }
 
     // not between the merchant and the player on a restart, which goes straight back to third person, nor from the furniture camera,
     // which was never left
@@ -1679,7 +1732,7 @@ void MenuCamera::Stop()
     if (pitchLevelled) {
         player->data.angle.x = playerAngleX;
     }
-    player->data.angle.z = playerAngleZ;
+    player->data.angle.z = firstPersonYaw.value_or(endAngleZ);
 
     camera->worldFOV = worldFOV;
     camera->Update();
@@ -1721,6 +1774,12 @@ void MenuCamera::Update(float interval)
     }
 
     const bool paused = RE::UI::GetSingleton()->GameIsPaused();
+
+    // turning them to face the camera, or the player turning them, is undone as the menu closes, but where they walked to is kept
+    const auto* controls = RE::PlayerControls::GetSingleton();
+    if (!paused && controls && controls->data.moveInputVec.Length() >= 0.01f) {
+        endAngleZ = RE::PlayerCharacter::GetSingleton()->GetAngleZ();
+    }
 
     // The view stays behind someone moving as the menu opens. In an unpaused menu, turn them to face it once they stop.
     if (turnOnStop && (!Settings::values.turnOnStop || paused)) {

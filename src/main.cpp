@@ -4,6 +4,7 @@
 #include "MenuPose.h"
 #include "Settings.h"
 #include "SettingsUI.h"
+#include "SpellHand.h"
 #include "ViewSwitchFix.h"
 
 void InitializeLog()
@@ -52,7 +53,7 @@ SKSE_PLUGIN_QUERY(const SKSE::QueryInterface* a_skse, SKSE::PluginInfo* a_info)
 SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 {
 	InitializeLog();
-	SKSE::Init(a_skse, false);
+	SKSE::Init(a_skse, { .log = false, .trampoline = true, .trampolineSize = 14 });
 
 	const auto messaging = SKSE::GetMessagingInterface();
 	messaging->RegisterListener([](SKSE::MessagingInterface::Message* msg) {
@@ -69,9 +70,11 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 			EventProcessor::GetSingleton()->Register();
 			break;
 		case SKSE::MessagingInterface::kPreLoadGame:
+			SpellHand::ResetEffects();
 			MenuPose::Reset();
 			break;
 		case SKSE::MessagingInterface::kNewGame:
+			SpellHand::ResetEffects();
 			MenuPose::Reset();
 			[[fallthrough]];
 		case SKSE::MessagingInterface::kPostLoadGame:
