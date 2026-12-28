@@ -312,12 +312,44 @@ namespace SpellHand
             return request;
         }
 
+        // A finished effect's 3D can outlive the request (nothing may tick it while
+        // paused), and culling a node doesn't unregister lights under it. Only call
+        // this on 3D belonging to an effect this plugin created.
+        int DropArtLights(RE::NiAVObject* root)
+        {
+            auto& scene = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
+            int count = 0;
+            RE::BSVisit::TraverseScenegraphLights(root, [&](RE::NiPointLight* light) {
+                light->GetLightRuntimeData().fade = 0.0f;
+                if (scene) {
+                    scene->RemoveLight(light);
+                }
+                ++count;
+                return RE::BSVisit::BSVisitControl::kContinue;
+            });
+            return count;
+        }
+
+        // Diagnostic: a count that keeps climbing while hovering means lights leak.
+        void LogSceneLights(const char* when)
+        {
+            if (auto& scene = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0]) {
+                auto& data = scene->GetRuntimeData();
+                logger::info("[LightDebug] {}: active {}, shadow {}, addQueue {}, removeQueue {}", when,
+                    data.activeLights.size(), data.activeShadowLights.size(),
+                    data.lightQueueAdd.size(), data.lightQueueRemove.size());
+            }
+        }
+
         void FinishPreviewArt(PreviewArt& request)
         {
             // An unresolved request may already be in the list; resolve
             // without ever using the native return value or broad sweeping.
             ResolvePreviewArt(request);
             if (request.effect && request.effect->artObject3D) {
+                if (const int count = DropArtLights(request.effect->artObject3D.get()); count > 0) {
+                    logger::info("[LightDebug] art {:08X} carried {} light(s)", request.art->GetFormID(), count);
+                }
                 request.effect->artObject3D->SetAppCulled(true);
             }
             PreviewOwnership::Finish(request.effect);
@@ -869,6 +901,7 @@ namespace SpellHand
             }
             RestoreReadied();
             StopArt(shown);
+            LogSceneLights("spell changed");
             shownSpell = spell;
             shownRight = right;
             shownLeft  = left;
