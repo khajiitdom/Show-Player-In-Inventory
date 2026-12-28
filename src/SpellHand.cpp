@@ -353,6 +353,10 @@ namespace SpellHand
                     logger::info("[LightDebug] art {:08X} carried {} light(s)", request.art->GetFormID(), count);
                 }
                 request.effect->artObject3D->SetAppCulled(true);
+                // Light Placer (and so Illuminated) drops an art's lights when the game
+                // detaches its effect, which a paused menu never gets to. Its lights can
+                // hang outside artObject3D, so detach our own effect here.
+                request.effect->Detach();
             }
             PreviewOwnership::Finish(request.effect);
             request = {};
