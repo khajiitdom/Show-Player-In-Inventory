@@ -343,6 +343,37 @@ namespace SpellHand
             }
         }
 
+        // Preview Light off: also darken what other mods light our preview with. Only
+        // our own effects are touched: lights in their art, and Light Placer's on the
+        // attach root, which it names after the effect's ID. Done every frame, as the
+        // owning mod may add them late or turn them back on.
+        void DarkenPreviewArt(PreviewArt& request)
+        {
+            auto* effect = request.effect.get();
+            if (!effect) {
+                return;
+            }
+            auto& scene = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
+            const auto darken = [&](RE::NiPointLight* light) {
+                light->GetLightRuntimeData().fade = 0.0f;
+                light->SetAppCulled(true);
+                if (scene) {
+                    scene->RemoveLight(light);
+                }
+            };
+            RE::BSVisit::TraverseScenegraphLights(effect->artObject3D.get(), [&](RE::NiPointLight* light) {
+                darken(light);
+                return RE::BSVisit::BSVisitControl::kContinue;
+            });
+            const auto tag = std::format("({})#", effect->effectID);
+            RE::BSVisit::TraverseScenegraphLights(effect->GetAttachRoot(), [&](RE::NiPointLight* light) {
+                if (std::string_view{ light->name.c_str() }.find(tag) != std::string_view::npos) {
+                    darken(light);
+                }
+                return RE::BSVisit::BSVisitControl::kContinue;
+            });
+        }
+
         void FinishPreviewArt(PreviewArt& request)
         {
             // An unresolved request may already be in the list; resolve
@@ -967,6 +998,16 @@ namespace SpellHand
         Charge(inMenu && readied && !PreserveExternalMagicArt());
         Wake(shown);
         Wake(held);
+        if (!Settings::values.previewLight) {
+            for (auto* each : { &shown, &held }) {
+                for (auto& own : each->effects) {
+                    DarkenPreviewArt(own);
+                }
+            }
+            for (auto& item : runePreview) {
+                DarkenPreviewArt(item.effect);
+            }
+        }
         if (!raise) {
             HideReadied();
         } else {
