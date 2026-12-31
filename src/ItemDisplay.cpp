@@ -66,7 +66,8 @@ namespace
         float y     = 0.0f;
     };
     Moved requirementsMoved;
-    bool  areaRaised = false;  // the rotation area lifted to the top of the menu
+    bool  requirementsFade = false;  // once moved, they no longer fade with the card on their own
+    bool  areaRaised       = false;  // the rotation area lifted to the top of the menu
 
     // the card's spot in the item menus as they lay it out, before the offsets, which with Auto-Adjustment a bench's card is put on so
     // it sits, and the sliders place it, the same everywhere
@@ -363,6 +364,26 @@ namespace
         return true;
     }
 
+    // the card's left and right edges, from its background if it has a named one, as moreHUD can stretch the text past them
+    bool GetCardSides(RE::GFxMovieView* view, float& left, float& right)
+    {
+        for (const char* path : { "_root.Menu.ItemInfoHolder.ItemInfo", "_root.Menu_mc.itemCard", "_root.Menu_mc.ItemCard_mc" }) {
+            RE::GFxValue shown;
+            if (!view->GetVariable(&shown, path) || !shown.IsDisplayObject()) {
+                continue;
+            }
+            for (const char* name : { "background", "Enchanting_Background", "Enchanting_Slim_Background" }) {
+                RE::GFxValue background;
+                if (Rect rect; shown.GetMember(name, &background) && background.IsDisplayObject() && GetBounds(view, background, rect)) {
+                    left  = rect.left;
+                    right = rect.right;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // the menus' stage is 1280 wide, and its middle stays at 640 however wide the screen is
     constexpr float STAGE_MIDDLE = 640.0f;
 
@@ -609,6 +630,23 @@ namespace
         }
         requirements.GetDisplayInfo(&info);
 
+        // some benches leave them on before an item's highlighted, faded out with the card, and others never fill them in
+        RE::GFxValue itemCard;
+        RE::GFxValue field;
+        RE::GFxValue text;
+        float        alpha = 100.0f;
+        if (view->GetVariable(&itemCard, "_root.Menu.ItemInfoHolder.ItemInfo") && itemCard.IsDisplayObject()) {
+            GetNumber(itemCard, "_alpha", alpha);
+        }
+        const bool filled = !(requirements.GetMember("AdditionalDescription", &field) && field.IsDisplayObject() && field.GetMember("text", &text) &&
+                              text.IsString() && !*text.GetString());
+        const bool shown  = filled && info.GetVisible() && alpha > 0.0f;
+
+        // Flash stops a clip's own fades once a script moves it, so they're faded with the card from then on
+        if (float now; requirementsFade && GetNumber(requirements, "_alpha", now) && std::abs(now - alpha) > 0.5f) {
+            requirements.SetMember("_alpha", alpha);
+        }
+
         // where the menu put them, unless they're still where they were moved to, which with Auto-Adjustment off they're put back from
         auto& moved = requirementsMoved;
         if (moved.valid && (atX != moved.x || atY != moved.y)) {
@@ -624,9 +662,10 @@ namespace
             clip.SetMember("_visible", true);
             return;
         }
-        requirementsShown |= info.GetVisible();
+        // left empty, the description's back
+        requirementsShown = filled && (requirementsShown || shown);
         clip.SetMember("_visible", !requirementsShown);
-        if (!requirementsShown || !info.GetVisible()) {
+        if (!shown) {
             return;
         }
 
@@ -645,6 +684,7 @@ namespace
             if (!moved.valid) {
                 moved = { true, atX, atY };
             }
+            requirementsFade = true;
             requirements.SetMember("_x", atX + byX * (local.right - local.left) / (now.right - now.left));
             requirements.SetMember("_y", atY + byY * (local.bottom - local.top) / (now.bottom - now.top));
             // as Flash keeps them, rounded to its twips, so the next frame finds them unchanged
@@ -684,6 +724,7 @@ namespace
             if (card.onSpot || !IsCraftingMenu(view) || !GetBounds(view, shape, left, top, right)) {
                 return;
             }
+            GetCardSides(view, left, right);
             if (LoadSpots(); itemMenuCard.valid && IsAutoAdjust()) {
                 const float by   = itemMenuCard.width / ((right - left) * stretch);
                 const float spot = STAGE_MIDDLE + (itemMenuCard.centreX - itemMenuCard.width * 0.5f - STAGE_MIDDLE) / stretch;
@@ -728,6 +769,7 @@ namespace
             putOnSpot();
             // the spot is where the menu put the card, before it was moved
             if (Rect now; !IsCraftingMenu(view) && GetBounds(view, clip, now)) {
+                GetCardSides(view, now.left, now.right);
                 const float dx = card.baseX - x;
                 itemMenuCard = { true, (now.left + now.right) * 0.5f + dx, now.top + card.baseY - y, now.right - now.left };
                 SaveSpots();
@@ -1086,18 +1128,19 @@ namespace ItemDisplay
         static int frames = 0;
         static bool ready = false;
         if (view != settling || menuOpened.exchange(false)) {
-            settling = view;
-            frames = 0;
-            ready = false;
-            card = {};
-            moreHUD = {};
-            labelBaseX = NAN;
-            labelBaseY = NAN;
+            settling          = view;
+            frames            = 0;
+            ready             = false;
+            card              = {};
+            moreHUD           = {};
+            labelBaseX        = NAN;
+            labelBaseY        = NAN;
             requirementsShown = false;
             requirementsMoved = {};
-            areaRaised = false;
-            menuLayout = Layout::kUnknown;
-            shownMenu  = MenuOf(view);
+            requirementsFade  = false;
+            areaRaised        = false;
+            menuLayout        = Layout::kUnknown;
+            shownMenu         = MenuOf(view);
         }
         menuShown = shownMenu.empty() || Settings::IsWatchedMenu(shownMenu);
 
